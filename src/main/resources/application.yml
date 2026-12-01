@@ -1,0 +1,48 @@
+spring:
+  application:
+    name: stockroom
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/stockroom}
+    username: ${DB_USERNAME:stockroom}
+    password: ${DB_PASSWORD:stockroom}
+    hikari:
+      maximum-pool-size: 10
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  flyway:
+    locations: classpath:db/migration
+  jackson:
+    default-property-inclusion: non_null
+
+server:
+  port: ${PORT:8080}
+  error:
+    include-message: never
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+    operations-sorter: alpha
+
+app:
+  jwt:
+    # Override in every real environment. Must be at least 32 bytes (HS256).
+    secret: ${JWT_SECRET:dev-only-secret-please-change-me-0123456789}
+    issuer: ${JWT_ISSUER:stockroom}
+    ttl: ${JWT_TTL:PT1H}
