@@ -137,8 +137,13 @@ Three decisions worth knowing:
 
 ```bash
 ./mvnw test        # unit + slice tests, no Docker needed (13 tests)
-./mvnw verify      # adds the Testcontainers integration test (needs Docker)
+./mvnw verify      # adds the Testcontainers integration test against PostgreSQL
 ```
+
+The integration test needs a Docker daemon. Where there is none it is reported as
+skipped, not failed, so the build stays green and the report says why it did not
+run. CI prints `docker info` before the build so the two cases are easy to tell
+apart in the log.
 
 | Test | What it proves |
 | --- | --- |

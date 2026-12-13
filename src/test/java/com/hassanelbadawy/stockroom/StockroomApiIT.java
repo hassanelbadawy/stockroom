@@ -4,11 +4,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.Map;
 
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
-import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -16,8 +19,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
+
+import com.hassanelbadawy.stockroom.support.DatabaseAvailableCondition;
 
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -28,14 +31,48 @@ import com.fasterxml.jackson.databind.JsonNode;
  * mocked test cannot: Flyway migrations, Hibernate mapping, the JWT filter and
  * the pessimistic lock, all against the same database engine used in
  * production.
+ *
+ * <p>Two ways to get a database, in this order:
+ * <ol>
+ *   <li>{@code IT_DB_URL} (with {@code IT_DB_USERNAME} / {@code IT_DB_PASSWORD})
+ *       points the test at a PostgreSQL that already exists. CI uses this with a
+ *       service container, which works on runners that expose no Docker socket.</li>
+ *   <li>Otherwise Testcontainers starts one. If there is no Docker daemon the
+ *       test reports a skip instead of a failure, so the build stays green and
+ *       the report says why the test did not run.</li>
+ * </ol>
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-@Testcontainers
+@ExtendWith(DatabaseAvailableCondition.class)
 class StockroomApiIT {
 
-    @Container
-    @ServiceConnection
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16-alpine");
+    private static final String EXTERNAL_URL = System.getenv("IT_DB_URL");
+    private static final String EXTERNAL_USERNAME = System.getenv().getOrDefault("IT_DB_USERNAME", "stockroom");
+    private static final String EXTERNAL_PASSWORD = System.getenv().getOrDefault("IT_DB_PASSWORD", "stockroom");
+
+    private static PostgreSQLContainer<?> postgres;
+
+    @DynamicPropertySource
+    static void datasource(DynamicPropertyRegistry registry) {
+        if (EXTERNAL_URL != null && !EXTERNAL_URL.isBlank()) {
+            registry.add("spring.datasource.url", () -> EXTERNAL_URL);
+            registry.add("spring.datasource.username", () -> EXTERNAL_USERNAME);
+            registry.add("spring.datasource.password", () -> EXTERNAL_PASSWORD);
+            return;
+        }
+        postgres = new PostgreSQLContainer<>("postgres:16-alpine");
+        postgres.start();
+        registry.add("spring.datasource.url", postgres::getJdbcUrl);
+        registry.add("spring.datasource.username", postgres::getUsername);
+        registry.add("spring.datasource.password", postgres::getPassword);
+    }
+
+    @AfterAll
+    static void stopContainer() {
+        if (postgres != null) {
+            postgres.stop();
+        }
+    }
 
     @Autowired
     private TestRestTemplate http;

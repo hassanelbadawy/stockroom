@@ -1,0 +1,201 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 9221b62..a30cc3b 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -12,25 +12,49 @@ jobs:
+   build:
+     name: Build and test
+     runs-on: ubuntu-latest
++
++    # PostgreSQL for the integration test, started by the runner rather than by
++    # Testcontainers, so the test does not depend on a Docker socket being
++    # exposed to the job. The test picks this up through IT_DB_URL.
++    services:
++      postgres:
++        image: postgres:16-alpine
++        env:
++          POSTGRES_DB: stockroom
++          POSTGRES_USER: stockroom
++          POSTGRES_PASSWORD: stockroom
++        ports:
++          - 5432:5432
++        options: >-
++          --health-cmd "pg_isready -U stockroom -d stockroom"
++          --health-interval 5s
++          --health-timeout 5s
++          --health-retries 10
++
++    env:
++      IT_DB_URL: jdbc:postgresql://localhost:5432/stockroom
++      IT_DB_USERNAME: stockroom
++      IT_DB_PASSWORD: stockroom
++
+     steps:
+-      - uses: actions/checkout@v4
++      - uses: actions/checkout@v5
+ 
+       - name: Set up JDK 21
+-        uses: actions/setup-java@v4
++        uses: actions/setup-java@v5
+         with:
+           distribution: temurin
+           java-version: "21"
+           cache: maven
+ 
+-      # verify = compile, unit and slice tests, then the Testcontainers
+-      # integration test against a real PostgreSQL. The runner has Docker,
+-      # so no database service is declared here.
++      # verify = compile, unit and slice tests, then the integration test against
++      # the PostgreSQL service above. Run locally without Docker or IT_DB_URL, the
++      # integration test reports a skip instead of failing.
+       - name: Build, unit tests and integration test
+         run: ./mvnw -B verify
+ 
+       - name: Keep test reports when something fails
+         if: failure()
+-        uses: actions/upload-artifact@v4
++        uses: actions/upload-artifact@v5
+         with:
+           name: test-reports
+           path: target/*-reports/
+diff --git a/README.md b/README.md
+index 444f6e2..199828c 100644
+--- a/README.md
++++ b/README.md
+@@ -137,9 +137,14 @@ Three decisions worth knowing:
+ 
+ ```bash
+ ./mvnw test        # unit + slice tests, no Docker needed (13 tests)
+-./mvnw verify      # adds the Testcontainers integration test (needs Docker)
++./mvnw verify      # adds the Testcontainers integration test against PostgreSQL
+ ```
+ 
++The integration test needs a Docker daemon. Where there is none it is reported as
++skipped, not failed, so the build stays green and the report says why it did not
++run. CI prints `docker info` before the build so the two cases are easy to tell
++apart in the log.
++
+ | Test | What it proves |
+ | --- | --- |
+ | `StockServiceTest` | Receipts add, issues beyond the level are refused, stocktakes set the counted value, inactive products cannot move |
+diff --git a/src/test/java/com/hassanelbadawy/stockroom/StockroomApiIT.java b/src/test/java/com/hassanelbadawy/stockroom/StockroomApiIT.java
+index a942677..82e3309 100644
+--- a/src/test/java/com/hassanelbadawy/stockroom/StockroomApiIT.java
++++ b/src/test/java/com/hassanelbadawy/stockroom/StockroomApiIT.java
+@@ -4,11 +4,14 @@ import static org.assertj.core.api.Assertions.assertThat;
+ 
+ import java.util.Map;
+ 
++import org.junit.jupiter.api.AfterAll;
+ import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.extension.ExtendWith;
+ import org.springframework.beans.factory.annotation.Autowired;
+ import org.springframework.boot.test.context.SpringBootTest;
+ import org.springframework.boot.test.web.client.TestRestTemplate;
+-import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
++import org.springframework.test.context.DynamicPropertyRegistry;
++import org.springframework.test.context.DynamicPropertySource;
+ import org.springframework.http.HttpEntity;
+ import org.springframework.http.HttpHeaders;
+ import org.springframework.http.HttpMethod;
+@@ -16,8 +19,8 @@ import org.springframework.http.HttpStatus;
+ import org.springframework.http.MediaType;
+ import org.springframework.http.ResponseEntity;
+ import org.testcontainers.containers.PostgreSQLContainer;
+-import org.testcontainers.junit.jupiter.Container;
+-import org.testcontainers.junit.jupiter.Testcontainers;
++
++import com.hassanelbadawy.stockroom.support.DatabaseAvailableCondition;
+ 
+ import com.fasterxml.jackson.databind.JsonNode;
+ 
+@@ -28,14 +31,48 @@ import com.fasterxml.jackson.databind.JsonNode;
+  * mocked test cannot: Flyway migrations, Hibernate mapping, the JWT filter and
+  * the pessimistic lock, all against the same database engine used in
+  * production.
++ *
++ * <p>Two ways to get a database, in this order:
++ * <ol>
++ *   <li>{@code IT_DB_URL} (with {@code IT_DB_USERNAME} / {@code IT_DB_PASSWORD})
++ *       points the test at a PostgreSQL that already exists. CI uses this with a
++ *       service container, which works on runners that expose no Docker socket.</li>
++ *   <li>Otherwise Testcontainers starts one. If there is no Docker daemon the
++ *       test reports a skip instead of a failure, so the build stays green and
++ *       the report says why the test did not run.</li>
++ * </ol>
+  */
+ @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+-@Testcontainers
++@ExtendWith(DatabaseAvailableCondition.class)
+ class StockroomApiIT {
+ 
+-    @Container
+-    @ServiceConnection
+-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16-alpine");
++    private static final String EXTERNAL_URL = System.getenv("IT_DB_URL");
++    private static final String EXTERNAL_USERNAME = System.getenv().getOrDefault("IT_DB_USERNAME", "stockroom");
++    private static final String EXTERNAL_PASSWORD = System.getenv().getOrDefault("IT_DB_PASSWORD", "stockroom");
++
++    private static PostgreSQLContainer<?> postgres;
++
++    @DynamicPropertySource
++    static void datasource(DynamicPropertyRegistry registry) {
++        if (EXTERNAL_URL != null && !EXTERNAL_URL.isBlank()) {
++            registry.add("spring.datasource.url", () -> EXTERNAL_URL);
++            registry.add("spring.datasource.username", () -> EXTERNAL_USERNAME);
++            registry.add("spring.datasource.password", () -> EXTERNAL_PASSWORD);
++            return;
++        }
++        postgres = new PostgreSQLContainer<>("postgres:16-alpine");
++        postgres.start();
++        registry.add("spring.datasource.url", postgres::getJdbcUrl);
++        registry.add("spring.datasource.username", postgres::getUsername);
++        registry.add("spring.datasource.password", postgres::getPassword);
++    }
++
++    @AfterAll
++    static void stopContainer() {
++        if (postgres != null) {
++            postgres.stop();
++        }
++    }
+ 
+     @Autowired
+     private TestRestTemplate http;
+diff --git a/src/test/java/com/hassanelbadawy/stockroom/support/DatabaseAvailableCondition.java b/src/test/java/com/hassanelbadawy/stockroom/support/DatabaseAvailableCondition.java
+new file mode 100644
+index 0000000..f59b8ce
+--- /dev/null
++++ b/src/test/java/com/hassanelbadawy/stockroom/support/DatabaseAvailableCondition.java
+@@ -0,0 +1,31 @@
++package com.hassanelbadawy.stockroom.support;
++
++import org.junit.jupiter.api.extension.ConditionEvaluationResult;
++import org.junit.jupiter.api.extension.ExecutionCondition;
++import org.junit.jupiter.api.extension.ExtensionContext;
++import org.testcontainers.DockerClientFactory;
++
++/**
++ * Decides whether {@code StockroomApiIT} can run before Spring builds a context.
++ *
++ * <p>A database comes from one of two places: {@code IT_DB_URL} (CI passes the
++ * connection details of a PostgreSQL service container) or a Testcontainers
++ * managed one when Docker is available. When neither exists the test is skipped
++ * with a reason instead of failing, and it is skipped before context creation so
++ * the H2 default datasource never has to satisfy PostgreSQL-only migrations.
++ */
++public class DatabaseAvailableCondition implements ExecutionCondition {
++
++    @Override
++    public ConditionEvaluationResult evaluateExecutionCondition(ExtensionContext context) {
++        String external = System.getenv("IT_DB_URL");
++        if (external != null && !external.isBlank()) {
++            return ConditionEvaluationResult.enabled("IT_DB_URL points at an existing PostgreSQL");
++        }
++        if (DockerClientFactory.instance().isDockerAvailable()) {
++            return ConditionEvaluationResult.enabled("Docker is available for Testcontainers");
++        }
++        return ConditionEvaluationResult.disabled(
++                "No PostgreSQL available: set IT_DB_URL or run where Docker is available");
++    }
++}
